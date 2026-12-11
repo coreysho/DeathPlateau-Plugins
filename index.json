@@ -7,7 +7,9 @@
       "author": "Corey",
       "version": "1.0",
       "url": "https://github.com/coreysho/DeathPlateau-Plugins/releases/download/coordinates-1.0/coordinates.jar",
-      "sha256": "7ec373a552caf7e96666ee18cd1892b7a66fa1d78e81baf4b0837af28e04f5eb"
+      "sha256": "7ec373a552caf7e96666ee18cd1892b7a66fa1d78e81baf4b0837af28e04f5eb",
+      "androidUrl": "https://github.com/coreysho/DeathPlateau-Plugins/releases/download/coordinates-1.0/coordinates-android-71280c1b112d.jar",
+      "androidSha256": "71280c1b112d25e1d8a9e56fe818d776daed2d6ca27a6ab28cd29e9b4b2a737a"
     },
     {
       "id": "xptracker",
@@ -16,7 +18,9 @@
       "author": "Corey",
       "version": "1.1",
       "url": "https://github.com/coreysho/DeathPlateau-Plugins/releases/download/xptracker-1.1/xptracker.jar",
-      "sha256": "4fb12e92ed80e4a24f7ad07aa184f9688cf7273dc775d7475fe296ad50becbad"
+      "sha256": "4fb12e92ed80e4a24f7ad07aa184f9688cf7273dc775d7475fe296ad50becbad",
+      "androidUrl": "https://github.com/coreysho/DeathPlateau-Plugins/releases/download/xptracker-1.1/xptracker-android-5367c01a9642.jar",
+      "androidSha256": "5367c01a964230416fd3a725ddbc0bbcba22cfa5d93b9523da682be1e5223195"
     }
   ]
 }
