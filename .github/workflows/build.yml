@@ -59,6 +59,24 @@ jobs:
         distribution: 'temurin'
         java-version: 21
 
+    # PHONE BUILDS (DeathPlateau-Bugs#220). Each plugin is also converted for the Android app by
+    # the plugin-dexer.jar of the client release it is compiled against, which needs Android's
+    # android.jar and d8 - the same SDK pieces the client's own release installs, from the same
+    # checked download. Not fatal: without the SDK the build still publishes every desktop jar and
+    # keeps the phone builds the index already has (tools/build.py says "phone builds: none - ...").
+    - name: Android SDK
+      continue-on-error: true
+      run: |
+        sdk="$RUNNER_TEMP/android-sdk"
+        mkdir -p "$sdk/cmdline-tools"
+        curl -sSfL -o "$RUNNER_TEMP/clt.zip" https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip
+        echo "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3  $RUNNER_TEMP/clt.zip" | sha256sum -c -
+        unzip -q "$RUNNER_TEMP/clt.zip" -d "$RUNNER_TEMP/clt"
+        mv "$RUNNER_TEMP/clt/cmdline-tools" "$sdk/cmdline-tools/latest"
+        yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --licenses > /dev/null
+        "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+        echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+
     # The builder's own tests, which are about what it REFUSES - a manifest that lies, a commit
     # that is a branch, a jar built for the wrong Java. Run before anything is published, because
     # a builder whose checks have stopped working publishes whatever it is given.
@@ -101,7 +119,7 @@ jobs:
         REPACKAGE: ${{ inputs.repackage }}
       run: |
         set -euo pipefail
-        while IFS=$'\t' read -r id version jar; do
+        while IFS=$'\t' read -r id version jar android; do
           tag="$id-$version"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" "$jar" \
@@ -109,25 +127,39 @@ jobs:
               --notes "Built from the commit pinned in plugins/$id.properties." \
               --latest=false
             echo "published $tag"
-            continue
-          fi
-          url="https://github.com/${{ github.repository }}/releases/download/$tag/$id.jar"
-          want=$(sha256sum "$jar" | cut -d' ' -f1)
-          got=$(curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$url" | sha256sum | cut -d' ' -f1)
-          if [ "$want" = "$got" ]; then
-            echo "$tag is already released with exactly this jar, leaving it alone"
-          elif [ "$REPACKAGE" = "true" ]; then
-            echo "$tag differs and repackage was asked for: replacing its jar"
-            gh release upload "$tag" "$jar" --clobber
           else
-            echo "$tag is released, but this build produces a different jar."
-            echo "  released $got"
-            echo "  built    $want"
-            echo
-            echo "A released version is immutable. If the code changed, give it a new version in"
-            echo "plugins/$id.properties. If only the packaging changed, re-run this workflow with"
-            echo "repackage set."
-            exit 1
+            url="https://github.com/${{ github.repository }}/releases/download/$tag/$id.jar"
+            want=$(sha256sum "$jar" | cut -d' ' -f1)
+            got=$(curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$url" | sha256sum | cut -d' ' -f1)
+            if [ "$want" = "$got" ]; then
+              echo "$tag is already released with exactly this jar, leaving it alone"
+            elif [ "$REPACKAGE" = "true" ]; then
+              echo "$tag differs and repackage was asked for: replacing its jar"
+              gh release upload "$tag" "$jar" --clobber
+            else
+              echo "$tag is released, but this build produces a different jar."
+              echo "  released $got"
+              echo "  built    $want"
+              echo
+              echo "A released version is immutable. If the code changed, give it a new version in"
+              echo "plugins/$id.properties. If only the packaging changed, re-run this workflow with"
+              echo "repackage set."
+              exit 1
+            fi
+          fi
+          # The phone build sits beside the jar in the same release, named by its own checksum
+          # (see ANDROID_URL in tools/build.py), so it is added when that exact build is not there
+          # yet and is never replaced: a new converter makes a new name, not a new file under an
+          # old one. A version released before phones simply gains one.
+          if [ "$android" != "-" ]; then
+            name=$(basename "$android")
+            assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+            if grep -qxF "$name" <<< "$assets"; then
+              echo "$tag already has $name"
+            else
+              gh release upload "$tag" "$android"
+              echo "added $name to $tag"
+            fi
           fi
         done < out/built.tsv
 
@@ -141,8 +173,12 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
-        while IFS=$'\t' read -r id version jar; do
-          url="https://github.com/${{ github.repository }}/releases/download/$id-$version/$id.jar"
+        # Each line names the desktop jar and, when there is one, the phone build (the index's
+        # androidUrl); both must serve exactly what this build made.
+        while IFS=$'\t' read -r id version desktop android; do
+         for jar in "$desktop" "$android"; do
+          [ "$jar" = "-" ] && continue
+          url="https://github.com/${{ github.repository }}/releases/download/$id-$version/$(basename "$jar")"
           want=$(sha256sum "$jar" | cut -d' ' -f1)
           # RETRIED ON A MISMATCH, not just on a failed request. A release asset that was just
           # uploaded is served from a cache that takes a moment to catch up, so the first fetch
@@ -164,7 +200,8 @@ jobs:
             echo "  returned $got"
             exit 1
           fi
-          echo "$id-$version serves the jar this build made"
+          echo "$id-$version serves the $(basename "$jar") this build made"
+         done
         done < out/built.tsv
 
     # index.json is what every client reads, so it is committed to main rather than attached to a

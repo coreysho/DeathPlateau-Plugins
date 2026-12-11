@@ -72,8 +72,9 @@ day. For each manifest it:
 4. packs that plugin's own classes with the `Plugin-Class` manifest the loader reads
 5. checks what the jar declares against what the manifest claims, and that every class in it is
    Java 8 - the client is, and a newer class file will not load
-6. publishes the jar as a release asset, confirms the url serves exactly that jar, and commits
-   the regenerated `index.json`
+6. converts it for phones (see [Phone builds](#phone-builds))
+7. publishes the jar and its phone build as release assets, confirms each url serves exactly
+   that file, and commits the regenerated `index.json`
 
 **The jars are reproducible.** Every zip entry is stamped 1980-01-01 and written in sorted order,
 so building the same commit twice gives the same bytes. That is what makes the checksum in the
@@ -91,6 +92,34 @@ by hand with `repackage` set.
 `jars/` holds the hand-built jars from before this, and the committed `index.json` still points at
 them. The first run of the workflow on `main` publishes the releases and rewrites the index to
 match, after which `jars/` is dead and can go.
+
+### Phone builds
+
+The Android app runs the same client, but it cannot load a desktop jar: Android runs dex, not
+class files, and the app's screen is not `java.awt`. So every plugin is also converted, with the
+`plugin-dexer.jar` attached to the **same** client release it was compiled against. The converter
+moves the plugin onto the app's stand-ins for the desktop classes (the same move the app's own
+build makes), checks that everything it calls exists on a phone, and compiles it to dex. The
+index gives the result as `androidUrl` and `androidSha256`, and the app's hub offers only that.
+
+- **Not every plugin is for phones.** One that draws its own window, or calls something only the
+  desktop has, is refused by the converter. It is still published for the desktop; its entry
+  simply has no phone build, and the app's hub shows it as "no phone version yet". The build log
+  says why on the plugin's line (`not for phones: ...`).
+- **A phone build is named by its own checksum** - `<id>-android-<first 12 of sha256>.jar`, in
+  the same release as the desktop jar. The desktop jar depends only on the commit, but the phone
+  build also depends on the converter, which changes with client releases. Naming it by content
+  keeps the rule that a url never changes meaning: a different phone build is a new file beside
+  the old one, never a replacement. A version released before phones simply gains one.
+- **Without a converter, nothing is taken away.** A client release from before phones has no
+  `plugin-dexer.jar`, and a run without the Android SDK cannot use one. The build then says
+  `phone builds: none - <why>`, and a plugin whose desktop jar is unchanged keeps the phone build
+  the committed index already gives it.
+
+To try it locally: an Android SDK with `platforms;android-36` and `build-tools;36.0.0` under
+`ANDROID_HOME`, and, to use a converter you built yourself rather than the release's,
+`DP_PLUGIN_DEXER=<path to plugin-dexer.jar>` (the client builds one with
+`./gradlew -p android pluginDexer`).
 
 ### Why not just commit the jar
 

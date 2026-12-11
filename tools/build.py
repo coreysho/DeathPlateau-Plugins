@@ -18,6 +18,17 @@ plugin is now a build failure here, before a player ever sees it.
     python3 tools/build.py --plugin xptracker
 
 Needs: git, javac/java/jar (8 or newer), and network access to GitHub.
+
+PHONE BUILDS. The Android app cannot load a desktop jar (class files, and calls to java.awt), so
+each plugin is also converted for phones by plugin-dexer.jar, which every client release attaches
+beside client.jar - the converter from the SAME release the plugin was compiled against. The index
+gives the result as androidUrl and androidSha256. That needs Android's android.jar and d8 (an SDK
+with platform PHONE_PLATFORM and build tools PHONE_BUILD_TOOLS, found through ANDROID_HOME). With
+no SDK, or a client release without the converter, the index simply has no phone builds - every
+desktop entry is still written - and the build says so. A plugin whose desktop jar is unchanged
+keeps the phone build the committed index.json already gives it, so a client release that went
+out without its converter does not take phones' plugins away. DP_PLUGIN_DEXER=<path> uses a local
+converter instead of the release's, to try a client change before it is released.
 """
 import argparse
 import hashlib
@@ -42,6 +53,22 @@ CLIENT_ASSET = 'client.jar'
 # Where a built jar is served from. Every plugin is published as a release asset of this repo,
 # tagged with the plugin's id and version, so a url never changes meaning once it exists.
 RELEASE_URL = 'https://github.com/coreysho/DeathPlateau-Plugins/releases/download/%s-%s/%s.jar'
+
+# A phone build is published in the same release as its desktop jar, under a name that carries the
+# start of its own checksum: <id>-android-<sha12>.jar. The desktop jar is fixed by its commit; the
+# phone build also depends on the converter and on D8, which change with client releases. Naming it
+# by its content keeps the rule that a url never changes meaning - a different phone build is a
+# different file beside the old one, never a replacement under the same name.
+ANDROID_URL = 'https://github.com/coreysho/DeathPlateau-Plugins/releases/download/%s-%s/%s'
+
+# The converter, attached to every client release, and the SDK pieces it runs with: the ones the
+# client's own APK is built with (android/build.gradle, compileSdk 36; build tools 36.0.0), so the
+# phone a plugin is checked against is the phone the app was built for. Exit codes from it: 0
+# converted, 3 the plugin needs something a phone does not have, anything else a failure.
+DEXER_ASSET = 'plugin-dexer.jar'
+PHONE_PLATFORM = 'android-36'
+PHONE_BUILD_TOOLS = '36.0.0'
+NOT_FOR_PHONES = 3
 
 REQUIRED = ('name', 'version', 'repository', 'commit', 'sourceDir', 'pluginClass')
 
@@ -117,12 +144,80 @@ def download_client(version, into):
     except Exception as error:
         raise Fail('could not read the %s release of %s: %s' % (version, CLIENT_REPO, error))
 
-    for asset in release.get('assets', []):
-        if asset.get('name') == CLIENT_ASSET:
-            jar = os.path.join(into, CLIENT_ASSET)
-            urllib.request.urlretrieve(asset['browser_download_url'], jar)
-            return jar, release.get('tag_name', version)
-    raise Fail('the %s release of %s has no %s' % (version, CLIENT_REPO, CLIENT_ASSET))
+    assets = dict((a.get('name'), a) for a in release.get('assets', []))
+    if CLIENT_ASSET not in assets:
+        raise Fail('the %s release of %s has no %s' % (version, CLIENT_REPO, CLIENT_ASSET))
+    jar = os.path.join(into, CLIENT_ASSET)
+    urllib.request.urlretrieve(assets[CLIENT_ASSET]['browser_download_url'], jar)
+    # The phone converter from the same release, when it has one: releases from before phones
+    # do not, and that is not an error - the index then has no phone builds.
+    dexer = None
+    if DEXER_ASSET in assets:
+        dexer = os.path.join(into, DEXER_ASSET)
+        urllib.request.urlretrieve(assets[DEXER_ASSET]['browser_download_url'], dexer)
+    return jar, release.get('tag_name', version), dexer
+
+
+def earlier_entries():
+    """The committed index's entries by id: where phone builds are kept from when none are made."""
+    try:
+        with open(os.path.join(ROOT, 'index.json'), encoding='utf-8') as f:
+            return dict((e['id'], e) for e in json.load(f).get('plugins', []) if 'id' in e)
+    except (OSError, ValueError):
+        return {}
+
+
+def keep_phone_build(earlier, entry):
+    """Give entry the phone build of its earlier index entry, if that was built from the same jar.
+
+    Only the same version AND the same desktop checksum: a phone build is converted from the
+    desktop jar, so a different jar under the same version (a repackaging) must not keep a phone
+    build that came from the old one.
+    """
+    if not earlier or earlier.get('version') != entry['version'] \
+            or earlier.get('sha256') != entry['sha256']:
+        return False
+    url, sha = earlier.get('androidUrl'), earlier.get('androidSha256')
+    if not url or not sha:
+        return False
+    entry['androidUrl'] = url
+    entry['androidSha256'] = sha
+    return True
+
+
+def find_phone_sdk():
+    """android.jar and d8.jar at the pinned versions, or (None, why) without them."""
+    sdk = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+    if not sdk:
+        return None, 'no Android SDK (ANDROID_HOME is not set)'
+    android_jar = os.path.join(sdk, 'platforms', PHONE_PLATFORM, 'android.jar')
+    d8 = os.path.join(sdk, 'build-tools', PHONE_BUILD_TOOLS, 'lib', 'd8.jar')
+    for path, what in ((android_jar, 'platform ' + PHONE_PLATFORM), (d8, 'build tools ' + PHONE_BUILD_TOOLS)):
+        if not os.path.isfile(path):
+            return None, 'the Android SDK at %s has no %s' % (sdk, what)
+    return (android_jar, d8), None
+
+
+def convert_for_phones(java_bin, phone, jar, plugin_id, jars):
+    """The plugin's phone build: (path, None), or (None, why it is not for phones).
+
+    Raises Fail when the converter itself fails - that is not a verdict on the plugin, and an
+    index built past it would quietly drop the phone build of a plugin that had one.
+    """
+    dexer, android_jar, d8 = phone
+    java = os.path.join(java_bin, 'java') if java_bin else 'java'
+    out = os.path.join(jars, plugin_id + '-android.jar')
+    r = run(java, '-jar', dexer, '--android-jar', android_jar, '--d8', d8, jar, out)
+    said = (r.stdout + r.stderr).strip()
+    if r.returncode == NOT_FOR_PHONES:
+        first = said.split('\n')[0]
+        return None, first[len('not for phones: '):] if first.startswith('not for phones: ') else first
+    if r.returncode != 0 or not os.path.isfile(out):
+        raise Fail('the phone conversion failed:\n%s' % said[-1500:])
+    # Named by its content: see ANDROID_URL.
+    named = os.path.join(jars, '%s-android-%s.jar' % (plugin_id, sha256(out)[:12]))
+    os.replace(out, named)
+    return named, None
 
 
 def client_api_level(java_home_bin, client_jar):
@@ -376,15 +471,27 @@ def build_one(manifest_path, context):
             'url': values.get('url') or RELEASE_URL % (plugin_id, values['version'], plugin_id),
             'sha256': sha256(jar),
         }
+        note = '%d sources, %d classes, %d bytes' % (source_count, packed, os.path.getsize(jar))
+        android = None
+        if context['phone']:
+            android, why = convert_for_phones(context['java_bin'], context['phone'], jar, plugin_id,
+                                              context['jars'])
+            if android:
+                entry['androidUrl'] = ANDROID_URL % (plugin_id, values['version'], os.path.basename(android))
+                entry['androidSha256'] = sha256(android)
+                note += '; phone build %d bytes' % os.path.getsize(android)
+            else:
+                note += '; not for phones: %s' % why
+        elif keep_phone_build(context['earlier'].get(plugin_id), entry):
+            note += '; keeps its earlier phone build'
         if declared_api:
             entry['clientApi'] = declared_api
         if values.get('warning'):
             entry['warning'] = values['warning']
 
-        note = '%d sources, %d classes, %d bytes' % (source_count, packed, os.path.getsize(jar))
         if built_api != declared_api:
             note += ', declares apiLevel %d (manifest says %d)' % (built_api, declared_api)
-        return entry, note
+        return entry, note, android
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -410,7 +517,7 @@ def main():
     os.makedirs(jars)
 
     wanted = client_version()
-    client_jar, client_tag = download_client(wanted, OUT)
+    client_jar, client_tag, dexer = download_client(wanted, OUT)
     client_api, why = client_api_level(java_bin, client_jar)
     print('client %s (%s), plugin API %d%s'
           % (client_tag, '%d KB' % (os.path.getsize(client_jar) // 1024), client_api,
@@ -426,9 +533,25 @@ def main():
         print(r.stderr[-2000:])
         raise SystemExit('build: tools/ReadDescriptor.java does not compile against that client')
 
+    # Phone builds: the release's converter (or DP_PLUGIN_DEXER's) and the SDK it runs with.
+    local_dexer = os.environ.get('DP_PLUGIN_DEXER')
+    if local_dexer:
+        if not os.path.isfile(local_dexer):
+            raise SystemExit('build: DP_PLUGIN_DEXER names no file: %s' % local_dexer)
+        dexer = local_dexer
+    phone = None
+    sdk, why_not = find_phone_sdk()
+    if not dexer:
+        why_not = 'client release %s has no %s' % (client_tag, DEXER_ASSET)
+    elif sdk:
+        phone = (dexer, sdk[0], sdk[1])
+    print('phone builds: %s' % ('with ' + (local_dexer or ('the %s converter' % client_tag))
+                                if phone else 'none - ' + why_not))
+
     context = {
         'java_bin': java_bin, 'client_jar': client_jar, 'client_tag': client_tag,
         'client_api': client_api, 'jars': jars, 'tools_classes': tools_classes,
+        'phone': phone, 'earlier': earlier_entries() if not phone else {},
     }
 
     manifests = sorted(f for f in os.listdir(PLUGINS) if f.endswith('.properties'))
@@ -441,12 +564,14 @@ def main():
     print()
 
     entries = []
+    phone_jars = {}
     failed = []
     for name in manifests:
         plugin_id = name[:-len('.properties')]
         try:
-            entry, note = build_one(os.path.join(PLUGINS, name), context)
+            entry, note, android = build_one(os.path.join(PLUGINS, name), context)
             entries.append(entry)
+            phone_jars[plugin_id] = android
             print('  ok   %-14s %s' % (plugin_id, note))
         except Fail as error:
             failed.append(plugin_id)
@@ -468,15 +593,18 @@ def main():
         f.write(text)
 
     # What the workflow needs to publish, in the one shape a shell loop can read without parsing
-    # JSON: id, version, jar. Writing it here rather than digging it back out of index.json in
-    # yaml-inside-bash-inside-python keeps the workflow to a read loop.
+    # JSON: id, version, jar, phone build ("-" for none). Writing it here rather than digging it
+    # back out of index.json in yaml-inside-bash-inside-python keeps the workflow to a read loop.
     with open(os.path.join(OUT, 'built.tsv'), 'w', encoding='utf-8') as f:
         for entry in entries:
-            f.write('%s\t%s\t%s\n'
-                    % (entry['id'], entry['version'], 'out/jars/%s.jar' % entry['id']))
+            android = phone_jars.get(entry['id'])
+            f.write('%s\t%s\t%s\t%s\n'
+                    % (entry['id'], entry['version'], 'out/jars/%s.jar' % entry['id'],
+                       'out/jars/%s' % os.path.basename(android) if android else '-'))
 
-    print('wrote out/index.json, out/built.tsv and %d jar%s under out/jars'
-          % (len(entries), '' if len(entries) == 1 else 's'))
+    made = sum(1 for a in phone_jars.values() if a)
+    print('wrote out/index.json, out/built.tsv and %d jar%s under out/jars, %d of them phone builds'
+          % (len(entries) + made, '' if len(entries) + made == 1 else 's', made))
     return 0
 
 

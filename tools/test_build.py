@@ -12,6 +12,7 @@ so what is being tested is the script as it ships. The client jar is downloaded 
     python3 tools/test_build.py [filter]
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -88,6 +89,138 @@ class Repo(object):
     def build(self, *args):
         return run(sys.executable, os.path.join(self.dir, 'tools', 'build.py'), *args,
                    cwd=self.dir)
+
+
+# A stand-in for "java -jar plugin-dexer.jar ... in.jar out.jar": what it does is chosen by the
+# FAKE_DEXER environment variable, so each verdict of the real converter can be produced at will.
+FAKE_JAVA = r"""#!/bin/sh
+for last; do :; done
+case "$FAKE_DEXER" in
+  ok) printf 'dex %s' "$FAKE_BYTES" > "$last"; echo "converted"; exit 0 ;;
+  phones) echo "not for phones: it uses java.awt.Robot"; echo "  more detail"; exit 3 ;;
+  fail) echo "D8 crashed"; exit 1 ;;
+  silent) exit 0 ;;
+esac
+exit 9
+"""
+
+
+def phone_tests(work, build):
+    fails = [0]
+
+    def check(ok, what):
+        print(('  ok   ' if ok else 'FAIL   ') + what)
+        if not ok:
+            fails[0] += 1
+
+    bin_dir = os.path.join(work, 'fakejava')
+    os.makedirs(bin_dir)
+    with open(os.path.join(bin_dir, 'java'), 'w') as f:
+        f.write(FAKE_JAVA)
+    os.chmod(os.path.join(bin_dir, 'java'), 0o755)
+    jars = os.path.join(work, 'phonejars')
+    os.makedirs(jars)
+    desktop = os.path.join(jars, 'mytool.jar')
+    with open(desktop, 'wb') as f:
+        f.write(b'desktop')
+    phone = ('dexer.jar', 'android.jar', 'd8.jar')
+
+    def convert(mode, data='x'):
+        os.environ['FAKE_DEXER'] = mode
+        os.environ['FAKE_BYTES'] = data
+        try:
+            return build.convert_for_phones(bin_dir, phone, desktop, 'mytool', jars), None
+        except build.Fail as e:
+            return None, str(e)
+        finally:
+            del os.environ['FAKE_DEXER'], os.environ['FAKE_BYTES']
+
+    (path, why), err = convert('ok', 'one')
+    check(path is not None and why is None and err is None, 'a converted plugin has a phone build')
+    if path:
+        name = os.path.basename(path)
+        check(name == 'mytool-android-%s.jar' % build.sha256(path)[:12],
+              'the phone build is named by its own checksum (%s)' % name)
+        check(not os.path.exists(os.path.join(jars, 'mytool-android.jar')),
+              'no unnamed phone build is left behind')
+    (other, _), _ = convert('ok', 'two')
+    check(path and other and os.path.basename(other) != os.path.basename(path),
+          'a different phone build gets a different name, never the old one\'s')
+
+    result, err = convert('phones')
+    check(result == (None, 'it uses java.awt.Robot'),
+          'a plugin that is not for phones is skipped, with the reason (%r)' % (result,))
+    result, err = convert('fail')
+    check(result is None and err and 'D8 crashed' in err,
+          'a converter that fails fails the build, with what it said')
+    result, err = convert('silent')
+    check(result is None and err is not None, 'a converter that says ok but writes nothing fails the build')
+    result, err = convert('unknown')
+    check(result is None and err is not None, 'any other exit code fails the build')
+
+    # Where the SDK pieces are looked for.
+    sdk = os.path.join(work, 'sdk')
+    saved = dict((k, os.environ.pop(k)) for k in ('ANDROID_HOME', 'ANDROID_SDK_ROOT') if k in os.environ)
+    try:
+        found, why = build.find_phone_sdk()
+        check(found is None and 'ANDROID_HOME' in why, 'no SDK: no phone builds, and it says why')
+        os.environ['ANDROID_HOME'] = sdk
+        os.makedirs(os.path.join(sdk, 'platforms', build.PHONE_PLATFORM))
+        open(os.path.join(sdk, 'platforms', build.PHONE_PLATFORM, 'android.jar'), 'w').close()
+        found, why = build.find_phone_sdk()
+        check(found is None and build.PHONE_BUILD_TOOLS in why,
+              'an SDK without the pinned build tools is not used, and it says which')
+        os.makedirs(os.path.join(sdk, 'build-tools', build.PHONE_BUILD_TOOLS, 'lib'))
+        open(os.path.join(sdk, 'build-tools', build.PHONE_BUILD_TOOLS, 'lib', 'd8.jar'), 'w').close()
+        found, why = build.find_phone_sdk()
+        check(found is not None and found[0].endswith('android.jar') and found[1].endswith('d8.jar'),
+              'an SDK with both is used')
+    finally:
+        os.environ.pop('ANDROID_HOME', None)
+        os.environ.update(saved)
+
+    # Keeping an earlier phone build when none is made.
+    earlier = {'version': '1.0', 'sha256': 'aa', 'androidUrl': 'https://x/a.jar', 'androidSha256': 'bb'}
+    for changes, kept, what in (({}, True, 'the same jar keeps its earlier phone build'),
+                                ({'version': '1.1'}, False, 'a new version does not keep it'),
+                                ({'sha256': 'cc'}, False, 'a repackaged jar does not keep it')):
+        entry = {'version': '1.0', 'sha256': 'aa'}
+        entry.update(changes)
+        got = build.keep_phone_build(earlier, entry)
+        check(got == kept and (entry.get('androidSha256') == 'bb') == kept, what)
+    entry = {'version': '1.0', 'sha256': 'aa'}
+    check(not build.keep_phone_build({'version': '1.0', 'sha256': 'aa'}, entry)
+          and 'androidUrl' not in entry, 'an entry that had none gets none')
+    check(not build.keep_phone_build(None, entry), 'a new plugin gets none')
+
+    # The real converter, when there is one to run.
+    dexer = os.environ.get('DP_PLUGIN_DEXER')
+    if not dexer or build.find_phone_sdk()[0] is None:
+        print('  --   the real converter is not run here (needs DP_PLUGIN_DEXER and an Android SDK)')
+        return fails[0]
+    r = run(sys.executable, os.path.join(HERE, 'build.py'), cwd=ROOT)
+    check(r.returncode == 0, 'the repo builds with phone builds')
+    with open(os.path.join(ROOT, 'out', 'index.json'), encoding='utf-8') as f:
+        entries = json.load(f)['plugins']
+    rows = {}
+    with open(os.path.join(ROOT, 'out', 'built.tsv'), encoding='utf-8') as f:
+        for line in f:
+            cols = line.rstrip('\n').split('\t')
+            rows[cols[0]] = cols
+    for entry in entries:
+        row = rows.get(entry['id'], [])
+        check(len(row) == 4 and row[3] != '-' and entry.get('androidUrl', '').endswith('/' + os.path.basename(row[3]))
+              and entry['androidUrl'].startswith('https://github.com/coreysho/DeathPlateau-Plugins/releases/download/%s-%s/'
+                                                 % (entry['id'], entry['version'])),
+              '%s: the index points at the phone build built.tsv publishes' % entry['id'])
+        if len(row) == 4 and row[3] != '-':
+            path = os.path.join(ROOT, row[3])
+            check(build.sha256(path) == entry.get('androidSha256'), '%s: its checksum is the file\'s' % entry['id'])
+            with zipfile.ZipFile(path) as z:
+                names = z.namelist()
+            check('classes.dex' in names and not any(n.endswith('.class') for n in names),
+                  '%s: it holds dex and no class files' % entry['id'])
+    return fails[0]
 
 
 def main():
@@ -225,6 +358,13 @@ def main():
             else:
                 print('FAIL   ' + what + ' - it was not')
                 fails += 1
+
+        # 5. Phone builds. The converter's verdicts are driven through a stand-in "java", so
+        # every exit code is covered on any machine; the real converter runs below when this
+        # machine has one (DP_PLUGIN_DEXER) and an Android SDK.
+        print()
+        print('5. phone builds')
+        fails += phone_tests(work, build)
 
         print()
         print('ALL PASS' if fails == 0 else '%d FAILED' % fails)
