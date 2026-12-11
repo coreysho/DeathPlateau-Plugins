@@ -73,8 +73,8 @@ day. For each manifest it:
 5. checks what the jar declares against what the manifest claims, and that every class in it is
    Java 8 - the client is, and a newer class file will not load
 6. converts it for phones (see [Phone builds](#phone-builds))
-7. publishes the jar as a release asset, confirms the url serves exactly that jar, and commits
-   the regenerated `index.json`
+7. publishes the jar and its phone build as release assets, confirms each url serves exactly
+   that file, and commits the regenerated `index.json`
 
 **The jars are reproducible.** Every zip entry is stamped 1980-01-01 and written in sorted order,
 so building the same commit twice gives the same bytes. That is what makes the checksum in the
